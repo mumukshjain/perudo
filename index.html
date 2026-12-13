@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Perudo – Liar's Dice</title>
-<meta name="claude:search" content="Perudo, a bluffing dice game (Liar's Dice, Dudo) with three ways to play: against computer opponents, pass-and-play on one device, or online with friends using a game code. Roll hidden dice, raise the bid, call Challenge (Dudo) or Calza, with wild ones and Palifico rounds. Dark green felt table with CSS dice.">
+<meta name="description" content="Perudo (Liar's Dice): play against the computer, pass-and-play on one device, or online with friends using a game code.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root{--felt:#0f3b2a;--felt2:#0a2a1e;--wood:#3b2414;--gold:#f0c35a;--cream:#f6efe0;--red:#d9534f;--ink:#1d1a16}
@@ -109,6 +109,7 @@ aside p.sys{color:var(--gold)}
 </main>
 <div id="modal"></div>
 
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const NAMES=["Pablo","Isabella","Diego","Lucia","Mateo","Carmen","Rafael","Sofia"];
 const PIPS={1:[4],2:[0,8],3:[0,4,8],4:[0,2,6,8],5:[0,2,4,6,8],6:[0,2,3,5,6,8]};
@@ -310,8 +311,54 @@ function applyState(d){
   lastState=Date.now();
   render();
 }
+
+/* ---------- peer-to-peer transport (PeerJS) ---------- */
+const genCode=()=>Array.from({length:4},()=>"ABCDEFGHJKLMNPQRSTUVWXYZ"[rnd(24)]).join('');
+function netJoin(c){
+  return new Promise((resolve,reject)=>{
+    const handlers={};let hostConn=null,closed=false;const conns=new Map();
+    const peer=isHost?new Peer('perudo-'+c.toLowerCase()):new Peer();
+    const dispatch=(topic,msg)=>(handlers[topic]||[]).forEach(h=>{try{h(msg)}catch(e){console.error(e)}});
+    const wire=conn=>{
+      conn.on('data',d=>{if(d&&typeof d.topic==='string')dispatch(d.topic,{topic:d.topic,data:d.data,peer:conn.peer,sameTab:false,isMe:false})});
+      conn.on('close',()=>{conns.delete(conn.peer);if(hostConn===conn)hostConn=null});
+    };
+    const connectHost=()=>{
+      if(closed||(hostConn&&hostConn.open)||!peer.id)return;
+      const cn=peer.connect('perudo-'+c.toLowerCase(),{reliable:true});
+      cn.on('open',()=>{hostConn=cn;wire(cn)});
+      cn.on('error',()=>{});
+    };
+    const net={
+      emit(topic,data){
+        const m={topic,data};
+        try{
+          if(isHost){conns.forEach(cn=>{if(cn.open)cn.send(m)})}
+          else if(hostConn&&hostConn.open)hostConn.send(m);
+          else connectHost();
+        }catch(e){}
+        return Promise.resolve();
+      },
+      on(topic,fn){(handlers[topic]=handlers[topic]||[]).push(fn);return()=>{handlers[topic]=(handlers[topic]||[]).filter(x=>x!==fn)}},
+      leave(){closed=true;try{peer.destroy()}catch(e){}}
+    };
+    let opened=false;
+    const to=setTimeout(()=>{if(!opened){try{peer.destroy()}catch(e){}reject(new Error('timeout'))}},12000);
+    peer.on('open',id=>{
+      opened=true;clearTimeout(to);
+      if(!isHost)myPeer=id;
+      else peer.on('connection',cn=>{cn.on('open',()=>{conns.set(cn.peer,cn);wire(cn)})});
+      resolve(net);
+    });
+    peer.on('error',e=>{
+      if(!opened){clearTimeout(to);try{peer.destroy()}catch(_){}reject(e)}
+      else if(e&&e.type==='peer-unavailable'){/* host not up yet: hello loop retries */}
+    });
+    peer.on('disconnected',()=>{if(!closed){try{peer.reconnect()}catch(e){}}});
+  });
+}
 async function setupRoom(c){
-  rm=await roomApi.join('perudo-'+c.toLowerCase());
+  rm=await netJoin(c);
   unsubs.push(rm.on('hello',m=>{
     if(m.sameTab){myPeer=m.peer;return}
     if(!isHost||!G)return;
@@ -339,11 +386,13 @@ async function setupRoom(c){
 }
 async function createOnline(){
   const name=cleanName(F.name)||'Host';
-  code=Array.from({length:4},()=>"ABCDEFGHJKLMNPQRSTUVWXYZ"[rnd(24)]).join('');
+  code=genCode();
   mode='online';isHost=true;
   G=newG([mk(name,'human',null)]);G.phase='lobby';
   localDice={};menu=null;
-  try{await setupRoom(code)}catch(e){leaveGame();menu='online';F.err="Couldn't open an online room.";render();return}
+  let ok=false;
+  for(let i=0;i<4&&!ok;i++){try{await setupRoom(code);ok=true}catch(e){if(e&&e.type==='unavailable-id'){code=genCode();continue}break}}
+  if(!ok){leaveGame();menu='online';F.err="Couldn't open an online room — check your connection and try again.";render();return}
   hbIv=setInterval(emitState,2500);
   sync();
 }
@@ -546,7 +595,7 @@ function modalHTML(){
   return '';
 }
 function menuHTML(){
-  const rs=roomState==='ok'?'':roomState==='pending'?'Connecting online play…':'Online play isn\'t available in this view (the page must be opened while signed in, by someone it was shared with).';
+  const rs=roomState==='ok'?'':roomState==='pending'?'Connecting online play…':'Online play needs an internet connection (the PeerJS library failed to load). Reload the page to try again.';
   const err=F.err?`<p style="color:#b00">${esc(F.err)}</p>`:'';
   const nameIn=`<label>Your name</label><input type="text" maxlength="14" value="${esc(F.name)}" oninput="F.name=this.value" placeholder="Your name">`;
   if(menu==='cpu')return `<div class="overlay"><div class="card"><h2>Play the computer</h2>${nameIn}
@@ -604,13 +653,7 @@ function setOpp(n){F.opp=n;render()}
 function setNp(n){F.np=n;render()}
 
 /* ---------- boot ---------- */
-(async()=>{
-  try{
-    if(!window.claude||!claude.use){roomState='none'}
-    else{roomApi=await claude.use('room');roomState=roomApi?'ok':'none'}
-  }catch(e){roomState='none'}
-  render();
-})();
+roomState=(typeof Peer!=='undefined')?'ok':'none';
 setInterval(()=>{if(mode==='online'&&!isHost&&G)render()},4000);
 render();
 </script>
