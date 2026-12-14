@@ -314,6 +314,7 @@ function applyState(d){
   if(logFull.length>80)logFull=logFull.slice(-80);
   if(d.r!==prevRound){localDice={};lastRound=d.r}
   lastState=Date.now();
+  if(menu==='joining')menu=null;
   render();
 }
 
@@ -562,7 +563,7 @@ function modalHTML(){
   if(rulesOpen)return rulesHTML();
   if(leaveOpen)return `<div class="overlay"><div class="card"><h2>Leave this game?</h2><p>${mode==='online'&&isHost?'You are the host — leaving ends the game for everyone.':'Your game will be lost.'}</p>
     <div class="row"><button class="btn" onclick="leaveGame()">Leave</button><button class="btn ghost" onclick="leaveOpen=false;render()">Keep playing</button></div></div></div>`;
-  if(!G||menu==='joining'){
+  if(!G){
     if(menu==='joining'){
       const waited=Date.now()-joinStart>9000;
       return `<div class="overlay"><div class="card"><h2>Joining ${esc(code)}…</h2>
