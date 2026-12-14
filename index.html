@@ -114,7 +114,7 @@ aside p.sys{color:var(--gold)}
 </main>
 <div id="modal"></div>
 
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <script>
 const NAMES=["Pablo","Isabella","Diego","Lucia","Mateo","Carmen","Rafael","Sofia"];
 const PIPS={1:[4],2:[0,8],3:[0,4,8],4:[0,2,6,8],5:[0,2,4,6,8],6:[0,2,3,5,6,8]};
@@ -318,50 +318,42 @@ function applyState(d){
   render();
 }
 
-/* ---------- peer-to-peer transport (PeerJS) ---------- */
+/* ---------- relay transport (public MQTT broker over WebSocket) ---------- */
 const genCode=()=>Array.from({length:4},()=>"ABCDEFGHJKLMNPQRSTUVWXYZ"[rnd(24)]).join('');
-function netJoin(c){
-  return new Promise((resolve,reject)=>{
-    const handlers={};let hostConn=null,closed=false;const conns=new Map();
-    const peer=isHost?new Peer('perudo-'+c.toLowerCase()):new Peer();
-    const dispatch=(topic,msg)=>(handlers[topic]||[]).forEach(h=>{try{h(msg)}catch(e){console.error(e)}});
-    const wire=conn=>{
-      conn.on('data',d=>{if(d&&typeof d.topic==='string')dispatch(d.topic,{topic:d.topic,data:d.data,peer:conn.peer,sameTab:false,isMe:false})});
-      conn.on('close',()=>{conns.delete(conn.peer);if(hostConn===conn)hostConn=null});
-    };
-    const connectHost=()=>{
-      if(closed||(hostConn&&hostConn.open)||!peer.id)return;
-      const cn=peer.connect('perudo-'+c.toLowerCase(),{reliable:true});
-      cn.on('open',()=>{hostConn=cn;wire(cn)});
-      cn.on('error',()=>{});
-    };
-    const net={
-      emit(topic,data){
-        const m={topic,data};
-        try{
-          if(isHost){conns.forEach(cn=>{if(cn.open)cn.send(m)})}
-          else if(hostConn&&hostConn.open)hostConn.send(m);
-          else connectHost();
-        }catch(e){}
-        return Promise.resolve();
-      },
-      on(topic,fn){(handlers[topic]=handlers[topic]||[]).push(fn);return()=>{handlers[topic]=(handlers[topic]||[]).filter(x=>x!==fn)}},
-      leave(){closed=true;try{peer.destroy()}catch(e){}}
-    };
-    let opened=false;
-    const to=setTimeout(()=>{if(!opened){try{peer.destroy()}catch(e){}reject(new Error('timeout'))}},12000);
-    peer.on('open',id=>{
-      opened=true;clearTimeout(to);
-      if(!isHost)myPeer=id;
-      else peer.on('connection',cn=>{cn.on('open',()=>{conns.set(cn.peer,cn);wire(cn)})});
-      resolve(net);
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081'];
+async function netJoin(c){
+  const base='perudo-k7/'+c.toLowerCase();
+  const id=Math.random().toString(36).slice(2,10);
+  const handlers={};let closed=false;
+  const dispatch=(topic,msg)=>(handlers[topic]||[]).forEach(h=>{try{h(msg)}catch(e){console.error(e)}});
+  const tryUrl=i=>new Promise((res,rej)=>{
+    const cl=mqtt.connect(BROKERS[i],{clientId:'prd_'+id+'_'+i,reconnectPeriod:2000,connectTimeout:6000,clean:true});
+    let done=false;
+    const fail=()=>{if(done)return;done=true;clearTimeout(t);try{cl.end(true)}catch(e){}rej(new Error('connect'))};
+    const t=setTimeout(fail,8000);
+    cl.on('connect',()=>{
+      if(done)return;
+      cl.subscribe(base,{qos:1},err=>{if(done)return;if(err){fail();return}done=true;clearTimeout(t);res(cl)});
     });
-    peer.on('error',e=>{
-      if(!opened){clearTimeout(to);try{peer.destroy()}catch(_){}reject(e)}
-      else if(e&&e.type==='peer-unavailable'){/* host not up yet: hello loop retries */}
-    });
-    peer.on('disconnected',()=>{if(!closed){try{peer.reconnect()}catch(e){}}});
+    cl.on('error',()=>{});
   });
+  let cl=null;
+  for(let i=0;i<BROKERS.length&&!cl;i++){try{cl=await tryUrl(i)}catch(e){}}
+  if(!cl)throw new Error('no broker');
+  if(!isHost)myPeer=id;
+  cl.on('message',(tp,payload)=>{
+    let m;try{m=JSON.parse(payload.toString())}catch(e){return}
+    if(!m||m.f===id||typeof m.t!=='string')return;
+    dispatch(m.t,{topic:m.t,data:m.d,peer:String(m.f),sameTab:false,isMe:false});
+  });
+  return{
+    emit(topic,data){
+      try{if(!closed)cl.publish(base,JSON.stringify({t:topic,d:data,f:id}),{qos:1})}catch(e){}
+      return Promise.resolve();
+    },
+    on(topic,fn){(handlers[topic]=handlers[topic]||[]).push(fn);return()=>{handlers[topic]=(handlers[topic]||[]).filter(x=>x!==fn)}},
+    leave(){closed=true;try{cl.end(true)}catch(e){}}
+  };
 }
 async function setupRoom(c){
   rm=await netJoin(c);
@@ -599,7 +591,7 @@ function modalHTML(){
   return '';
 }
 function menuHTML(){
-  const rs=roomState==='ok'?'':roomState==='pending'?'Connecting online play…':'Online play needs an internet connection (the PeerJS library failed to load). Reload the page to try again.';
+  const rs=roomState==='ok'?'':roomState==='pending'?'Connecting online play…':'Online play needs an internet connection (the connection library failed to load). Reload the page to try again.';
   const err=F.err?`<p style="color:#b00">${esc(F.err)}</p>`:'';
   const nameIn=`<label>Your name</label><input type="text" maxlength="14" value="${esc(F.name)}" oninput="F.name=this.value" placeholder="Your name">`;
   if(menu==='cpu')return `<div class="overlay"><div class="card"><h2>Play the computer</h2>${nameIn}
@@ -671,7 +663,7 @@ function setOpp(n){F.opp=n;render()}
 function setNp(n){F.np=n;render()}
 
 /* ---------- boot ---------- */
-roomState=(typeof Peer!=='undefined')?'ok':'none';
+roomState=(typeof mqtt!=='undefined')?'ok':'none';
 setInterval(()=>{if(mode==='online'&&!isHost&&G)render()},4000);
 render();
 </script>
